@@ -490,3 +490,105 @@ class TestBankSheet:
         wb3 = OutputWorkbook(path)
         assert len(wb3.rows()) == 2
         assert len(wb3.bank_rows()) == 2
+
+
+# ---------------------------------------------------------------------------
+# Hand-edited workbooks: formulas/text in money columns, Total row below data
+# ---------------------------------------------------------------------------
+
+
+def _saved_two_rows(path: Path) -> None:
+    wb = OutputWorkbook(path)
+    wb.append([make_row(day=1), make_row(day=2)])
+    wb.save()
+
+
+def _edit(path: Path, edits: dict[str, object]) -> None:
+    book = openpyxl.load_workbook(path)
+    ws = book["Purchases"]
+    for ref, value in edits.items():
+        ws[ref] = value
+    book.save(path)
+
+
+class TestHandEditedMoneyCells:
+    def test_total_formula_derived_from_net_plus_tax(self, tmp_path: Path) -> None:
+        path = tmp_path / "w.xlsx"
+        _saved_two_rows(path)
+        _edit(path, {"G4": "=SUM(KosibahImport[[#This Row],[Net]:[Sales Tax]])"})
+        rows = OutputWorkbook(path).rows()
+        assert rows[0].total == Decimal("108.88")
+
+    def test_net_and_tax_formulas_derived(self, tmp_path: Path) -> None:
+        path = tmp_path / "w.xlsx"
+        _saved_two_rows(path)
+        _edit(path, {"E4": "=G4-F4", "F5": "=G5-E5", "H4": "=F4/E4"})
+        rows = OutputWorkbook(path).rows()
+        assert rows[0].net == Decimal("100.00")
+        assert rows[0].tax_rate == Decimal("0")
+        assert rows[1].sales_tax == Decimal("8.88")
+
+    def test_text_amounts_parsed(self, tmp_path: Path) -> None:
+        path = tmp_path / "w.xlsx"
+        _saved_two_rows(path)
+        _edit(path, {"E4": " $1,234.50 ", "G4": " 29.36 ", "L4": "=YEAR(B4)"})
+        row = OutputWorkbook(path).rows()[0]
+        assert row.net == Decimal("1234.50")
+        assert row.total == Decimal("29.36")
+        assert row.year == 2026
+
+    def test_unparseable_names_cell(self, tmp_path: Path) -> None:
+        path = tmp_path / "w.xlsx"
+        _saved_two_rows(path)
+        _edit(path, {"G5": "abc"})
+        with pytest.raises(ValueError, match=r"Purchases!G5: cannot read 'abc' as a number"):
+            OutputWorkbook(path).rows()
+
+    def test_two_formulas_raises(self, tmp_path: Path) -> None:
+        path = tmp_path / "w.xlsx"
+        _saved_two_rows(path)
+        _edit(path, {"E4": "=1", "G4": "=2"})
+        with pytest.raises(ValueError, match="Purchases!"):
+            OutputWorkbook(path).rows()
+
+    def test_rows_does_not_write_back_formulas(self, tmp_path: Path) -> None:
+        path = tmp_path / "w.xlsx"
+        _saved_two_rows(path)
+        formula = "=SUM(KosibahImport[[#This Row],[Net]:[Sales Tax]])"
+        _edit(path, {"G4": formula})
+        wb = OutputWorkbook(path)
+        wb.rows()
+        wb.append([make_row(day=3)])
+        wb.save()
+        assert openpyxl.load_workbook(path)["Purchases"]["G4"].value == formula
+
+
+class TestTotalRowPreserved:
+    def test_total_row_moves_below_new_rows(self, tmp_path: Path) -> None:
+        path = tmp_path / "w.xlsx"
+        _saved_two_rows(path)
+        _edit(
+            path,
+            {"B6": "Total", "E6": "=SUBTOTAL(109,E$4:E5)", "G6": "=SUBTOTAL(109,G4:G5)", "K6": "=SUBTOTAL(109,K5:K5)"},
+        )
+        wb = OutputWorkbook(path)
+        wb.append([make_row(day=3), make_row(day=4)])
+        wb.save()
+        ws = openpyxl.load_workbook(path)["Purchases"]
+        assert ws["C6"].value == "Mood Fabrics"
+        assert ws["B8"].value == "Total"
+        assert ws["E8"].value == "=SUBTOTAL(109,E$4:E7)"
+        assert ws["G8"].value == "=SUBTOTAL(109,G4:G7)"
+        assert ws["K8"].value == "=SUBTOTAL(109,K5:K5)"  # range not starting at row 4: untouched
+        assert ws["B9"].value is None
+        assert ws.tables["KosibahImport"].ref == "B3:Q7"
+        assert len(OutputWorkbook(path).rows()) == 4
+
+    def test_save_without_append_keeps_custom_total_row(self, tmp_path: Path) -> None:
+        path = tmp_path / "w.xlsx"
+        _saved_two_rows(path)
+        _edit(path, {"B6": "Total", "C6": "my label", "E6": "=SUBTOTAL(109,E4:E5)"})
+        OutputWorkbook(path).save()
+        ws = openpyxl.load_workbook(path)["Purchases"]
+        assert ws["C6"].value == "my label"
+        assert ws["E6"].value == "=SUBTOTAL(109,E4:E5)"

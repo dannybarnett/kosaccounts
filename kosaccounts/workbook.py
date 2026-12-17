@@ -25,8 +25,10 @@ CONTRACT (implement; do not change signatures):
 from __future__ import annotations
 
 import os
+import re
+from copy import copy
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import openpyxl
@@ -80,6 +82,86 @@ COLUMN_WIDTHS = {
     "P": 24,
     "Q": 18,
 }
+
+def _parse_year(value, row_date) -> int:
+    """Year cell -> int; formula/text/blank -> the row date's year (else 0)."""
+    if isinstance(value, bool):
+        value = None
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(Decimal(value.strip()))
+        except (InvalidOperation, ValueError):
+            pass
+    return row_date.year if isinstance(row_date, date) else 0
+
+
+_FORMULA = object()  # sentinel: the cell holds a formula; derive the value from the other cells
+
+
+def _parse_decimal(value, where: str):
+    """Cell value -> Decimal, None (blank) or _FORMULA. Raises ValueError naming `where`."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{where}: cannot read {value!r} as a number")
+    if isinstance(value, (int, float, Decimal)):
+        return Decimal(str(value))
+    text = str(value).strip()
+    if text.startswith("="):
+        return _FORMULA
+    cleaned = text.replace("$", "").replace(",", "").replace(" ", "")
+    if cleaned == "":
+        return None
+    negative = cleaned.startswith("(") and cleaned.endswith(")")
+    if negative:
+        cleaned = cleaned[1:-1]
+    try:
+        d = Decimal(cleaned)
+    except InvalidOperation:
+        raise ValueError(f"{where}: cannot read {value!r} as a number") from None
+    if not d.is_finite():
+        raise ValueError(f"{where}: cannot read {value!r} as a number")
+    return -d if negative else d
+
+
+def _derive_money(net, tax, total, tax_rate, sheet: str, r: int):
+    """Resolve formula sentinels among net/sales tax/total/tax rate; blanks become 0."""
+    forms = [n for n, v in (("E", net), ("F", tax), ("G", total)) if v is _FORMULA]
+    if len(forms) > 1:
+        cells = ", ".join(f"{sheet}!{c}{r}" for c in forms)
+        raise ValueError(f"{cells}: cannot derive values, more than one of Net/Sales Tax/Total is a formula")
+    zero = Decimal("0")
+    if net is _FORMULA:
+        net = (total or zero) - (tax or zero)
+    elif tax is _FORMULA:
+        tax = (total or zero) - (net or zero)
+    elif total is _FORMULA:
+        total = (net or zero) + (tax or zero)
+    if tax_rate is _FORMULA:
+        tax_rate = zero
+    return (
+        net if net is not None else zero,
+        tax if tax is not None else zero,
+        total if total is not None else zero,
+        tax_rate if tax_rate is not None else zero,
+    )
+
+
+_RANGE_RE = re.compile(r"(\$?[A-Z]{1,3})(\$?)(\d+):(\$?[A-Z]{1,3})(\$?)(\d+)")
+
+
+def _shift_total_formula(formula: str, new_last: int) -> str:
+    """Rewrite A1:B1 ranges that start at FIRST_DATA_ROW so they end at `new_last`."""
+
+    def repl(m: re.Match) -> str:
+        if int(m.group(3)) != FIRST_DATA_ROW:
+            return m.group(0)
+        return f"{m.group(1)}{m.group(2)}{m.group(3)}:{m.group(4)}{m.group(5)}{new_last}"
+
+    return _RANGE_RE.sub(repl, formula)
+
 
 def _check_formula(r: int) -> str:
     return f'=IF(ROUND(E{r}+F{r},2)=ROUND(G{r},2),"ok","!!!!")'
@@ -154,10 +236,15 @@ class OutputWorkbook:
                 row_date = row_date.date()
             company = self.ws.cell(row=r, column=3).value or ""
             category = self.ws.cell(row=r, column=4).value or ""
-            net = self.ws.cell(row=r, column=5).value
-            sales_tax = self.ws.cell(row=r, column=6).value
-            total = self.ws.cell(row=r, column=7).value
-            tax_rate = self.ws.cell(row=r, column=8).value
+            sh = PurchaseRow.SHEET_NAME
+            net, sales_tax, total, tax_rate = _derive_money(
+                _parse_decimal(self.ws.cell(row=r, column=5).value, f"{sh}!E{r}"),
+                _parse_decimal(self.ws.cell(row=r, column=6).value, f"{sh}!F{r}"),
+                _parse_decimal(self.ws.cell(row=r, column=7).value, f"{sh}!G{r}"),
+                _parse_decimal(self.ws.cell(row=r, column=8).value, f"{sh}!H{r}"),
+                sh,
+                r,
+            )
             payment_method = self.ws.cell(row=r, column=9).value or ""
             notes = self.ws.cell(row=r, column=11).value or ""
             year = self.ws.cell(row=r, column=12).value
@@ -174,13 +261,13 @@ class OutputWorkbook:
                 date=row_date,
                 company=str(company),
                 category=str(category),
-                net=Decimal(str(net)) if net is not None else Decimal("0"),
-                sales_tax=Decimal(str(sales_tax)) if sales_tax is not None else Decimal("0"),
-                total=Decimal(str(total)) if total is not None else Decimal("0"),
-                tax_rate=Decimal(str(tax_rate)) if tax_rate is not None else Decimal("0"),
+                net=net,
+                sales_tax=sales_tax,
+                total=total,
+                tax_rate=tax_rate,
                 payment_method=str(payment_method),
                 notes=str(notes),
-                year=int(year) if year is not None else 0,
+                year=_parse_year(year, row_date),
                 source_file=str(source_file),
                 processed_on=processed_on,
                 status=status,
@@ -210,13 +297,37 @@ class OutputWorkbook:
         self.ws.cell(row=r, column=17, value=row.copied_to_master)
         row.sheet_row = r
 
+    def _total_row_below_data(self) -> bool:
+        """True when a hand-added/saved "Total" row sits directly after the data."""
+        if not self._has_data():
+            return False
+        val = self.ws.cell(row=self._last_data_row + 1, column=FIRST_COL).value
+        return isinstance(val, str) and val.strip() == "Total"
+
     def append(self, rows: list[PurchaseRow]) -> None:
-        """Append after the last data row; sets each row.sheet_row."""
-        r = self._last_data_row + 1 if self._has_data() else FIRST_DATA_ROW
+        """Append after the last data row; sets each row.sheet_row. A Total row directly below the
+        data is preserved: it is moved below the new rows and its ranges extended."""
+        start = self._last_data_row + 1 if self._has_data() else FIRST_DATA_ROW
+        saved = None
+        if self._total_row_below_data():
+            old_total = start
+            saved = []
+            for c in range(FIRST_COL, LAST_COL + 1):
+                cell = self.ws.cell(row=old_total, column=c)
+                saved.append((cell.value, copy(cell._style)))
+                cell.value = None
+        r = start
         for row in rows:
             self._write_row(r, row)
             r += 1
         self._last_data_row = r - 1
+        if saved is not None:
+            for i, (value, style) in enumerate(saved):
+                cell = self.ws.cell(row=r, column=FIRST_COL + i)
+                if isinstance(value, str) and value.startswith("="):
+                    value = _shift_total_formula(value, self._last_data_row)
+                cell.value = value
+                cell._style = style
 
     def update(self, rows: list[PurchaseRow]) -> None:
         """Rewrite rows in place by sheet_row (used by reconcile for bank_ref/notes/status)."""
@@ -400,10 +511,11 @@ class OutputWorkbook:
         table.tableStyleInfo = _TABLE_STYLE
         ws.add_table(table)
 
-        # Totals row (skip when zero data rows)
-        if has_data:
+        # Totals row (skip when zero data rows). An existing "Total" row directly below the data
+        # (ours, or hand-edited by the owner) is left exactly as it is: append() already moved it
+        # and extended its ranges. Only create the default one when none is there.
+        if has_data and not self._total_row_below_data():
             totals_row = last + 1
-            # Clear any stray content below (in case previous totals row was longer/shorter)
             ws.cell(row=totals_row, column=2, value="Total")
             for c in range(3, 5):
                 ws.cell(row=totals_row, column=c, value=None)

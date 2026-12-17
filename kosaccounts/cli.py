@@ -38,6 +38,7 @@ from kosaccounts.intake import puller
 from kosaccounts.intake.auth_setup import run_auth_setup
 from kosaccounts.intake.dropbox_client import AuthFailure, MissingSecret, client_from_env
 from kosaccounts.intake.lock import LockHeld
+from kosaccounts.intake.retry import retry_pending
 from kosaccounts.intake.state import IntakeState
 from kosaccounts.intake.watcher import Watcher
 from kosaccounts.ledger import Ledger
@@ -384,6 +385,18 @@ def cmd_intake_listen(args: argparse.Namespace, cfg: Config) -> int:
 
 
 def cmd_intake_reconcile(args: argparse.Namespace, cfg: Config) -> int:
+    code = _intake_pull(cfg)
+    # Even if the pull failed or was skipped, files already on disk may be waiting on a retry.
+    try:
+        for folder, outcome in retry_pending(cfg).items():
+            print(f"{folder}: unprocessed files found; pipeline {outcome}")
+    except Exception:
+        logger.exception("retry of unprocessed files failed")
+        return 1
+    return code
+
+
+def _intake_pull(cfg: Config) -> int:
     try:
         client = client_from_env()
         state = IntakeState(cfg.intake.db_path)

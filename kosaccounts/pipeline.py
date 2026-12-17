@@ -280,6 +280,7 @@ def run_pipeline(cfg: Config, dry_run: bool = False, stages: Optional[Sequence[S
             cfg,
             run_time,
             all_rows=current_workbook_rows,
+            known_bank_refs={br.ref for br in existing_bank_rows},
         )
     else:
         reconcile_result = ReconcileResult()

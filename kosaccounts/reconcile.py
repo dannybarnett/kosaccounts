@@ -21,6 +21,8 @@ Rules:
   ReconcileResult.matched[txn.ref] = row.source_file. If the txn was "old" (already had a bank-only
   row), that bank-only row's status becomes "Superseded" and its notes gain
   "Receipt arrived: <row.source_file>" -> superseded_rows.
+- A txn whose ref is in `known_bank_refs` (already on the Bank sheet) is also "old": it never
+  gets a new bank-only row, even if Danny deleted the earlier one.
 - Unmatched active NEW debit: new PurchaseRow via suppliers.match(description, context=description,
   source_file), category = match.default_category or "" (Review), total = amount, sales_tax = 0,
   net = amount, tax_rate = 0, notes = "From bank statement; no receipt", status "Review" ->
@@ -73,6 +75,7 @@ def reconcile(
     processed_on: datetime,
     *,
     all_rows: Optional[list[PurchaseRow]] = None,
+    known_bank_refs: Optional[set[str]] = None,
 ) -> ReconcileResult:
     result = ReconcileResult()
 
@@ -86,10 +89,16 @@ def reconcile(
         if r.bank_ref and r.status != "Superseded" and _NO_RECEIPT_NOTE in r.notes:
             bank_only_by_ref[r.bank_ref] = r
 
+    # A txn is also "old" when its ref is already on the Bank sheet: a bank-only Purchases row is
+    # created only the first time a txn is seen, so a row Danny deleted is never re-created.
+    old_refs = set(bank_only_by_ref) | set(known_bank_refs or ())
+
     ignore_terms = [s.lower() for s in cfg.bank.ignore_descriptions]
 
     active_txns: list[BankTxn] = []
     for txn in txns:
+        # Credits/transfers are always filtered out unless the txn already has a bank-only row;
+        # known_bank_refs only governs whether a bank-only row is created (below).
         is_new = txn.ref not in bank_only_by_ref
         if is_new:
             desc_lower = txn.description.lower()
@@ -163,8 +172,9 @@ def reconcile(
     for txn in active_txns:
         if id(txn) in matched_txn_ids:
             continue
-        if txn.ref in bank_only_by_ref:
-            # Old debit, still unmatched: it already has a bank-only row; leave it alone.
+        if txn.ref in old_refs:
+            # Old debit, still unmatched: it already has (or had, and Danny deleted) a bank-only
+            # row, or is already on the Bank sheet; leave it alone.
             continue
 
         match = suppliers.match(txn.description, context=txn.description, source_file=txn.source_file)
@@ -204,7 +214,7 @@ def reconcile(
     # (resurrected) txns' periods were already used to annotate rows in an earlier run.
     periods: list[tuple] = []
     for txn in txns:
-        if txn.ref in bank_only_by_ref:
+        if txn.ref in old_refs:
             continue
         if txn.statement_start is not None and txn.statement_end is not None:
             periods.append((txn.statement_start, txn.statement_end))

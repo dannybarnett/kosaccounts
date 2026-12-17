@@ -517,3 +517,39 @@ def test_statement_payment_method_comes_from_config(cfg, tmp_path):
     result = reconcile([receipt], txns, Book(), categories, cfg, now)
     assert receipt.payment_method == "Discover"
     assert result.new_rows[0].payment_method == "Discover"
+
+
+def test_known_bank_ref_without_bank_only_row_is_not_recreated(cfg, categories) -> None:
+    """Danny deleted the bank-only Purchases row; the txn is still on the Bank sheet as
+    "No receipt". It must stay that way: no new bank-only row."""
+    old_txn = make_txn(day=5, description="Weird New Vendor LLC", amount="12.00", ref="gone-ref")
+    result = reconcile(
+        [], [old_txn], FakeSupplierBook(), categories, cfg, PROCESSED_ON,
+        all_rows=[], known_bank_refs={"gone-ref"},
+    )
+    assert result.new_rows == []
+    assert result.unmatched_txns == []
+    assert result.ignored_txns == []
+
+
+def test_unknown_ref_still_creates_bank_only_row(cfg, categories) -> None:
+    txn = make_txn(day=5, description="Weird New Vendor LLC", amount="12.00", ref="fresh")
+    result = reconcile(
+        [], [txn], FakeSupplierBook(), categories, cfg, PROCESSED_ON,
+        all_rows=[], known_bank_refs={"other"},
+    )
+    assert len(result.new_rows) == 1
+    assert result.new_rows[0].bank_ref == "fresh"
+
+
+def test_late_receipt_still_matches_known_txn_with_deleted_row(cfg, categories) -> None:
+    receipt = make_row(day=5, company="Weird New Vendor LLC", total="12.00",
+                       source_file="expenses/late.pdf")
+    old_txn = make_txn(day=5, description="Weird New Vendor LLC", amount="12.00", ref="gone-ref")
+    result = reconcile(
+        [receipt], [old_txn], FakeSupplierBook(), categories, cfg, PROCESSED_ON,
+        all_rows=[receipt], known_bank_refs={"gone-ref"},
+    )
+    assert receipt.bank_ref == "gone-ref"
+    assert result.matched == {"gone-ref": "expenses/late.pdf"}
+    assert result.new_rows == []
