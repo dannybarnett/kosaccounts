@@ -23,3 +23,9 @@ kosaccounts.env
 data/*.bak-*
 output/*.bak-*
 output/*.bak-*
+
+#Microsoft office backup files
+~$*
+
+# macOS Finder metadata
+.DS_Store
